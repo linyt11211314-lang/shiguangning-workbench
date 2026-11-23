@@ -11,6 +11,11 @@
 const fs = require('fs');
 const path = require('path');
 
+/** 历史版本目录（放在子目录，不会被 key()/length()/clear() 误当成数据键） */
+const HISTORY_DIR_NAME = '_history';
+/** 每个键保留的历史份数（防止含图片的选品库把磁盘撑爆） */
+const MAX_HISTORY_PER_KEY = 20;
+
 /** 把任意键名收敛为安全文件名（仅保留字母数字与 ._- ） */
 function safeKey(key) {
   return String(key).replace(/[^A-Za-z0-9._\-]/g, '_');
@@ -18,6 +23,70 @@ function safeKey(key) {
 
 function jsonPath(dataDir, key) {
   return path.join(dataDir, safeKey(key) + '.json');
+}
+
+function historyRoot(dataDir) {
+  return path.join(dataDir, HISTORY_DIR_NAME);
+}
+
+/** 时间戳：YYYYMMDD-HHMMSS-mmm（字典序即时间序，便于排序清理） */
+function stamp() {
+  const d = new Date();
+  const p = (n, w) => String(n).padStart(w || 2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${p(d.getMilliseconds(), 3)}`;
+}
+
+/**
+ * 原子写：先写临时文件并 flush 落盘，再 rename 覆盖正式文件。
+ * 写入中断时最多留下 .tmp 垃圾，正式文件保持上一次的完整内容——
+ * 彻底杜绝「先 truncate 再写」导致的 0 字节灾难（11-20 选品库事故根因）。
+ */
+function atomicWrite(p, value, encoding) {
+  const tmp = p + '.tmp';
+  const opts = { flush: true };
+  if (encoding) opts.encoding = encoding;
+  try {
+    fs.writeFileSync(tmp, value, opts);
+  } catch (e) {
+    // 极老 Node 不支持 flush 选项时降级；Electron 33 内置 Node 20+ 正常走上面
+    if (e && (e.code === 'EINVAL' || /flush/i.test(String(e && e.message)))) {
+      fs.writeFileSync(tmp, value, encoding || undefined);
+    } else {
+      throw e;
+    }
+  }
+  try {
+    fs.renameSync(tmp, p); // Node 在 Windows 上以 MOVEFILE_REPLACE_EXISTING 覆盖已存在文件
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (_) { /* 忽略 */ }
+    throw e; // 宁可本次保存失败，也绝不损坏旧文件
+  }
+}
+
+/** 覆盖前把旧内容快照到 _history/；失败不影响主数据写入 */
+function snapshotHistory(dataDir, key, oldValue) {
+  if (!oldValue || !oldValue.length) return null; // 空内容（如已损坏的 0 字节文件）不入历史
+  try {
+    const hd = historyRoot(dataDir);
+    fs.mkdirSync(hd, { recursive: true });
+    const base = safeKey(key);
+    const name = `${base}.${stamp()}.json`;
+    const hp = path.join(hd, name);
+    if (fs.existsSync(hp)) return null; // 同一毫秒内重复保存不重复留档
+    atomicWrite(hp, oldValue, 'utf8');
+
+    // 超出上限时删最旧的（文件名时间戳字典序即时间序）
+    const prefix = base + '.';
+    const files = fs.readdirSync(hd)
+      .filter((f) => f.startsWith(prefix) && f.endsWith('.json'))
+      .sort();
+    for (let i = 0; i < files.length - MAX_HISTORY_PER_KEY; i++) {
+      try { fs.unlinkSync(path.join(hd, files[i])); } catch (_) { /* 忽略 */ }
+    }
+    return name;
+  } catch (_) {
+    return null; // 历史是安全网，不能反过来阻断正常保存
+  }
 }
 
 exports.createJsonStore = function createJsonStore(dataDir) {
@@ -35,7 +104,41 @@ exports.createJsonStore = function createJsonStore(dataDir) {
     },
     set(key, value) {
       const p = jsonPath(dataDir, key);
-      fs.writeFileSync(p, value, 'utf8');
+      let old = null;
+      try {
+        if (fs.existsSync(p)) old = fs.readFileSync(p, 'utf8');
+      } catch (_) { old = null; }
+      if (old === value) return; // 内容未变：不写盘、不留历史（避免频繁保存刷屏）
+      if (old && old.length) snapshotHistory(dataDir, key, old);
+      atomicWrite(p, value, 'utf8');
+    },
+    /** 列出某键的历史版本（新→旧），供排查/手动恢复 */
+    listHistory(key) {
+      try {
+        const hd = historyRoot(dataDir);
+        if (!fs.existsSync(hd)) return [];
+        const prefix = safeKey(key) + '.';
+        return fs.readdirSync(hd)
+          .filter((f) => f.startsWith(prefix) && f.endsWith('.json'))
+          .sort()
+          .reverse()
+          .map((f) => {
+            const st = fs.statSync(path.join(hd, f));
+            return { name: f, size: st.size, mtime: st.mtime.toISOString() };
+          });
+      } catch (_) {
+        return [];
+      }
+    },
+    /** 读取指定历史版本内容；严格校验文件名防路径穿越 */
+    readHistory(key, name) {
+      try {
+        if (typeof name !== 'string' || !/^[A-Za-z0-9._-]+\.\d{8}-\d{6}-\d{3}\.json$/.test(name)) return null;
+        if (!name.startsWith(safeKey(key) + '.')) return null;
+        return fs.readFileSync(path.join(historyRoot(dataDir), name), 'utf8');
+      } catch (_) {
+        return null;
+      }
     },
     remove(key) {
       try {

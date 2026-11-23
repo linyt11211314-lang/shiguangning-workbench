@@ -89,8 +89,41 @@ function snapshotHistory(dataDir, key, oldValue) {
   }
 }
 
-exports.createJsonStore = function createJsonStore(dataDir) {
+/**
+ * 镜像备份：把主数据文件同步一份到 EXE 目录旁的数据备份文件夹。
+ * 这是纯增量保险——所有失败都被吞掉，绝不影响主数据保存。
+ */
+function mirrorSet(mirrorDir, key, value) {
+  if (!mirrorDir) return;
+  try {
+    const p = path.join(mirrorDir, safeKey(key) + '.json');
+    let old = null;
+    try { old = fs.readFileSync(p, 'utf8'); } catch (_) { /* 首次不存在 */ }
+    if (old !== value) atomicWrite(p, value, 'utf8');
+  } catch (_) { /* 镜像失败不影响主数据 */ }
+}
+
+/** 启动时全量同步：把主目录现有数据补到镜像（覆盖历史遗留、未触发 set 的键） */
+function syncAllToMirror(dataDir, mirrorDir) {
+  if (!mirrorDir) return;
+  try {
+    fs.mkdirSync(mirrorDir, { recursive: true });
+    for (const f of fs.readdirSync(dataDir)) {
+      if (!f.endsWith('.json')) continue;
+      const src = path.join(dataDir, f);
+      const dst = path.join(mirrorDir, f);
+      let a;
+      try { a = fs.readFileSync(src, 'utf8'); } catch (_) { continue; }
+      let b = null;
+      try { b = fs.readFileSync(dst, 'utf8'); } catch (_) { /* 首次不存在 */ }
+      if (a !== b) atomicWrite(dst, a, 'utf8');
+    }
+  } catch (_) { /* 镜像失败不影响主数据 */ }
+}
+
+exports.createJsonStore = function createJsonStore(dataDir, mirrorDir) {
   fs.mkdirSync(dataDir, { recursive: true });
+  syncAllToMirror(dataDir, mirrorDir);
 
   return {
     get(key) {
@@ -108,9 +141,10 @@ exports.createJsonStore = function createJsonStore(dataDir) {
       try {
         if (fs.existsSync(p)) old = fs.readFileSync(p, 'utf8');
       } catch (_) { old = null; }
-      if (old === value) return; // 内容未变：不写盘、不留历史（避免频繁保存刷屏）
+      if (old === value) { mirrorSet(mirrorDir, key, value); return; } // 内容未变：主文件不写，但补一次镜像
       if (old && old.length) snapshotHistory(dataDir, key, old);
       atomicWrite(p, value, 'utf8');
+      mirrorSet(mirrorDir, key, value); // 镜像同步（失败被吞，不影响主数据）
     },
     /** 列出某键的历史版本（新→旧），供排查/手动恢复 */
     listHistory(key) {
@@ -146,6 +180,9 @@ exports.createJsonStore = function createJsonStore(dataDir) {
       } catch (_) {
         /* 不存在则忽略 */
       }
+      if (mirrorDir) {
+        try { fs.unlinkSync(path.join(mirrorDir, safeKey(key) + '.json')); } catch (_) { /* 忽略 */ }
+      }
     },
     clear() {
       try {
@@ -160,6 +197,15 @@ exports.createJsonStore = function createJsonStore(dataDir) {
         }
       } catch (_) {
         /* 目录不可读则忽略 */
+      }
+      if (mirrorDir) {
+        try {
+          for (const f of fs.readdirSync(mirrorDir)) {
+            if (f.endsWith('.json')) {
+              try { fs.unlinkSync(path.join(mirrorDir, f)); } catch (_) { /* 忽略 */ }
+            }
+          }
+        } catch (_) { /* 忽略 */ }
       }
     },
     key(i) {

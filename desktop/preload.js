@@ -16,13 +16,15 @@ const path = require('path');
 const core = require('./storage-core.js');
 
 const dataDir = process.env.SGN_DATA_DIR || path.join(process.cwd(), 'sgn-data');
+// 镜像备份目录（EXE 目录下的「拾光柠数据备份」），由主进程注入；未配置则不启用
+const mirrorDir = process.env.SGN_MIRROR_DIR || null;
 try {
   fs.mkdirSync(dataDir, { recursive: true });
 } catch (_) {
   /* 忽略 */
 }
 
-const jsonStore = core.createJsonStore(dataDir);
+const jsonStore = core.createJsonStore(dataDir, mirrorDir);
 
 const shim = {
   getItem(k) {

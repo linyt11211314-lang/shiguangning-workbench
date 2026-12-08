@@ -18,6 +18,7 @@ const DEFAULTS = {
   totalSales: '',     // 总销售额 AED（空 = 售价 × 销量；填了则覆盖）
   costCny: '',        // 采购成本 元
   headKgPrice: '',    // 头程运费单价 元/kg
+  customHeadCny: '',  // 自定义单件头程成本 元/件（填了优先于按重量计算，自动 × 汇率换 AED）
   unitWeight: '',     // 单件实重 kg（头程按"实重 vs 体积重"取大计费）
   dimLength: '',      // 长 cm
   dimWidth: '',       // 宽 cm
@@ -104,6 +105,8 @@ export function compute(s, rate) {
   const totalSalesInput = num(s.totalSales);
   const costCny = num(s.costCny);
   const headKgPrice = num(s.headKgPrice);
+  const customHeadCny = num(s.customHeadCny); // 自定义单件头程成本（人民币）
+  const useCustomHead = customHeadCny > 0;    // 填了且 >0 则优先于按重量计算
   const unitWeight = num(s.unitWeight);
   const boxWeight = num(s.boxWeight);
   const fbaFee = num(s.fbaFee);
@@ -150,6 +153,13 @@ export function compute(s, rate) {
     unitHeadAED = headKgPrice * chargeableKg * rate;
     headByVolume = volumetricKg > unitWeight;
     weightLabel = '单件实重';
+  }
+
+  // 第三种方式：自定义单件头程成本（人民币）→ 自动 × 汇率换算 AED，优先于按重量计算
+  const customHeadAED = customHeadCny * rate;
+  if (useCustomHead) {
+    unitHeadAED = customHeadAED;                 // 直接覆盖为换算后的单件头程
+    boxHeadTotalAED = unitHeadAED * boxQty;      // 箱子口径同步（展示用）
   }
 
   const unitCostAED = costCny * rate;
@@ -202,6 +212,7 @@ export function compute(s, rate) {
 
   return {
     unitCostAED, unitHeadAED, unitTotalAED,
+    customHeadCny, customHeadAED, useCustomHead,
     volumetricKg, chargeableKg, headByVolume,
     sourceWeight: source === 'box' ? boxWeight : unitWeight,
     boxVolumetricKg, boxHeadTotalAED, boxWeight, boxQty,
@@ -330,6 +341,18 @@ export function render(container, ctx) {
         <div class="fba-dim-vol" id="fbaBoxVol">填箱长/箱宽/箱高 + 体积重系数后自动计算整箱体积重</div>
         <div class="fba-grid cols-2" style="margin-top:10px;">${costCommonFields}</div>
       </div>
+
+      <div class="fba-section-title fba-custom-head-title">💰 自定义头程成本（填了优先于上方按重量计算）</div>
+      <div class="fba-custom-head" id="fbaCustomHeadBlock">
+        <div class="fba-grid cols-2">
+          ${field('customHeadCny', '自定义头程成本', '人民币/件', state, '留空则按上方重量计算')}
+          <div class="fba-field">
+            <label>换算后单件头程<span class="fba-unit">AED/件</span></label>
+            <div class="fba-custom-head-preview" id="fbaCustomHeadPreview">—</div>
+          </div>
+        </div>
+        <div class="fba-dim-vol" id="fbaCustomHeadHint">输入人民币金额后自动 × 汇率 ${fmt(rate, 4)} 换算为 AED，并直接作为单件头程计入成本。</div>
+      </div>
     </div>`;
   const adFields =
     field('adSpend', '广告花费', 'AED', state) +
@@ -379,6 +402,12 @@ export function render(container, ctx) {
       .fba-dim-block.active .fba-dim-head { color: var(--accent,#6c5ce7); }
       .fba-dim-vol { font-size:12px; color: var(--muted,#6a6a78); margin-top:8px; font-weight:500; }
       .fba-dim-vol.has-value { color: var(--accent,#6c5ce7); }
+      .fba-custom-head-title { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border,#ececf1); }
+      .fba-custom-head { padding:10px 14px; border:1px solid var(--border,#ececf1); border-radius:10px; background: transparent; }
+      .fba-custom-head.active { border-color: var(--accent,#6c5ce7); background: rgba(108,92,231,.05); }
+      .fba-custom-head-preview { width:100%; box-sizing:border-box; padding:9px 10px; border:1px dashed var(--border,#e3e3ea);
+        border-radius:9px; font-size:14px; font-weight:600; background:var(--input,#fafafe); color:var(--muted,#8a8a99); }
+      .fba-custom-head.active .fba-custom-head-preview { color:var(--accent,#6c5ce7); border-color:var(--accent,#6c5ce7); }
       .fba-grid.cols-3 { grid-template-columns: repeat(3, 1fr); }
 
       .fba-main { min-width: 0; }
@@ -426,7 +455,7 @@ export function render(container, ctx) {
           <div class="fba-results" id="fbaResults"></div>
           <div class="fba-note" id="fbaNote">
             利润计算口径与选品库一致：净利润 = 销售额 − 佣金 − 广告 − VAT − 仓储 − 退货 − FBA − 头程 − 采购成本。汇率口径：1 元 = ${fmt(rate, 4)} AED。
-            体积重来源：「按产品尺寸」= 单件长 × 宽 × 高 ÷ 系数，与「单件实重」取大 → 单件计费重；「按箱子尺寸」= 整箱长 × 宽 × 高 ÷ 系数，与「整箱重量」取大 → 整箱计费重，再 ÷ 单箱件数 摊到每件（按整箱付运费）。
+            头程三选一（优先级从高到低）：①「自定义头程成本」填了人民币金额 → 自动 × 汇率换算 AED 作为单件头程；②「按箱子尺寸」= 整箱长 × 宽 × 高 ÷ 系数，与「整箱重量」取大 → 整箱计费重 × 单价 × 汇率 ÷ 单箱件数；③「按产品尺寸」= 单件长 × 宽 × 高 ÷ 系数，与「单件实重」取大 → 单件计费重 × 单价 × 汇率。
             单件总成本 = 采购 × 汇率 + 单件头程；销售额默认 = 售价 × 销量；填了「总销售额」则以其为准。广告花费优先按实际金额扣减；未填时按「广告费率 %」扣减。
           </div>
           <div class="fba-actions">
@@ -450,6 +479,9 @@ export function render(container, ctx) {
     const sourceLabel = r.dimSource === 'box' ? '箱子尺寸' : '产品尺寸';
     const sw = r.sourceWeight != null ? r.sourceWeight : 0;
     const headDetail = (() => {
+      if (r.useCustomHead) {
+        return `自定义头程 ${fmt(r.customHeadCny)} 元 × ${fmt(rate, 4)} = ${fmt(r.customHeadAED)} AED/件（已覆盖按重量计算）`;
+      }
       if (r.dimSource === 'box') {
         // 箱子段：整箱重量 vs 整箱体积重（不除件数）→ 整箱计费重；÷单箱件数 → 单件头程
         const vb = (r.boxVolumetricKg != null) ? r.boxVolumetricKg : 0;
@@ -493,8 +525,18 @@ export function render(container, ctx) {
         boxVolEl.textContent = '填箱长/箱宽/箱高 + 体积重系数后自动计算整箱体积重';
       }
     }
+    // 自定义头程：换算预览 + 生效高亮
+    const customBlock = container.querySelector('#fbaCustomHeadBlock');
+    const customPreview = container.querySelector('#fbaCustomHeadPreview');
+    if (customBlock) customBlock.classList.toggle('active', !!r.useCustomHead);
+    if (customPreview) {
+      customPreview.textContent = r.useCustomHead
+        ? `${fmt(r.customHeadCny)} 元 × ${fmt(rate, 4)} = ${fmt(r.customHeadAED)} AED/件`
+        : '按上方重量计算';
+    }
     resultsEl.innerHTML = `
       <div class="fba-kpi"><div class="k">单件总成本（AED）</div><div class="v">${fmt(r.unitTotalAED)}</div><div class="sub">采购 ${fmt(r.unitCostAED)} + 头程 ${fmt(r.unitHeadAED)}</div></div>
+      <div class="fba-kpi"><div class="k">单件头程（AED）</div><div class="v">${fmt(r.unitHeadAED)}</div><div class="sub">${r.useCustomHead ? `自定义 ${fmt(r.customHeadCny)} 元 × 汇率 ${fmt(rate, 4)}` : `按${sourceLabel} · 计费重 ${fmt(r.chargeableKg)} kg`}</div></div>
       <div class="fba-kpi"><div class="k">单件净利润（AED）</div><div class="v ${clsUnitNet}">${fmt(r.unitNetProfit)}</div><div class="sub">净利润 ÷ 销量</div></div>
       <div class="fba-kpi"><div class="k">销售额（AED）</div><div class="v">${fmt(r.sales)}</div><div class="sub">${salesSource}</div></div>
       <div class="fba-kpi hl"><div class="k">净利润（AED）</div><div class="v ${clsNet}">${fmt(r.netProfit)}</div></div>
